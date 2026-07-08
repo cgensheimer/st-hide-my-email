@@ -1,0 +1,336 @@
+openapi: 3.1.0
+info:
+  title: iCloud Hide My Email (private web API)
+  version: "1.0.0"
+  description: |
+    Private endpoints used by the icloud.com Hide My Email UI.
+    **Not a public Apple API.** Account risk is yours; keep usage personal and low-volume.
+
+    ## Auth
+
+    There is no token you mint yourself. Auth is the full iCloud **web session cookie**
+    set (`X-APPLE-WEBAUTH-*`, PCS keys, etc.) established by logging into icloud.com.
+
+    Practical approach (proven): embed a `WKWebView` on `icloud.com`, let the user log
+    in (including 2FA), then run every call as in-page `fetch(..., { credentials: "include" })`.
+    Cookies attach same-site; Swift never stores credentials.
+
+    ## Transport quirks
+
+    - Request bodies are JSON **bytes** but `Content-Type` must be **`text/plain`**
+      (keeps the request “simple” and avoids a CORS preflight). Do not “fix” to
+      `application/json`.
+    - Every call needs query params: `clientBuildNumber`, `clientMasteringNumber`,
+      `clientId`, `dsid`. Discover at runtime — do not hardcode forever.
+    - Host is sharded: `https://p{N}-maildomainws.icloud.com`. Read `p{N}` from a
+      live request when possible; `p65` is a common default, not universal.
+
+    ## Response envelope
+
+    Success: `{ "success": true, "timestamp": <sec>, "result": ... }`
+    Failure: `{ "success": false, "error": { "code": "..." } }`
+
+    ## Behavioral facts (live-verified)
+
+    1. **Generate is ephemeral.** Nothing is stored until reserve.
+    2. **Candidates stay reservable** even after newer generates — no generate→reserve binding.
+    3. **Reserve returns a stub.** `createTimestamp` is 0; `forwardToEmail` is absent.
+       Always refetch via `list` (or `get`) for the canonical record.
+    4. Web sessions are **short-lived**. Expect re-login; do not design for headless
+       background operation.
+
+servers:
+  - url: https://p65-maildomainws.icloud.com
+    description: >
+      Example shard. Replace p65 with the account’s real prefix when discovered.
+
+security:
+  - webSessionCookie: []
+
+paths:
+  /v1/hme/generate:
+    post:
+      summary: Generate a candidate address
+      description: >
+        Returns one ephemeral candidate. “Regenerate” = call again.
+        A prior candidate remains reservable after a newer generate.
+      parameters:
+        - $ref: "#/components/parameters/clientBuildNumber"
+        - $ref: "#/components/parameters/clientMasteringNumber"
+        - $ref: "#/components/parameters/clientId"
+        - $ref: "#/components/parameters/dsid"
+      requestBody:
+        required: true
+        content:
+          text/plain:
+            schema:
+              type: object
+              required: [langCode]
+              properties:
+                langCode:
+                  type: string
+                  example: en-us
+            example: '{"langCode":"en-us"}'
+      responses:
+        "200":
+          description: Candidate proposed
+          content:
+            application/json:
+              schema:
+                allOf:
+                  - $ref: "#/components/schemas/Envelope"
+                  - type: object
+                    properties:
+                      result:
+                        type: object
+                        required: [hme]
+                        properties:
+                          hme:
+                            type: string
+                            format: email
+                            example: century.musks0y@icloud.com
+
+  /v1/hme/reserve:
+    post:
+      summary: Reserve (commit) a candidate
+      description: >
+        Claims a candidate and attaches metadata. The returned `hme` record is a
+        **stub** — do not trust `createTimestamp` or forwarding fields. Refetch via
+        list/get. Client APIs should return only `anonymousId` (or success) so callers
+        cannot accidentally trust the stub.
+      parameters:
+        - $ref: "#/components/parameters/clientBuildNumber"
+        - $ref: "#/components/parameters/clientMasteringNumber"
+        - $ref: "#/components/parameters/clientId"
+        - $ref: "#/components/parameters/dsid"
+      requestBody:
+        required: true
+        content:
+          text/plain:
+            schema:
+              type: object
+              required: [hme, label]
+              properties:
+                hme:
+                  type: string
+                  format: email
+                  description: Candidate from /generate
+                label:
+                  type: string
+                  example: Newsletter — Beli
+                note:
+                  type: string
+                  description: Optional
+            example: '{"hme":"century.musks0y@icloud.com","label":"test","note":""}'
+      responses:
+        "200":
+          description: Alias reserved (result.hme is a stub)
+          content:
+            application/json:
+              schema:
+                allOf:
+                  - $ref: "#/components/schemas/Envelope"
+                  - type: object
+                    properties:
+                      result:
+                        type: object
+                        properties:
+                          hme:
+                            $ref: "#/components/schemas/HmeRecord"
+
+  /v2/hme/list:
+    get:
+      summary: List all aliases + forwarding config
+      description: >
+        Full set for the account. Prefer this over per-alias get for list UIs.
+      parameters:
+        - $ref: "#/components/parameters/clientBuildNumber"
+        - $ref: "#/components/parameters/clientMasteringNumber"
+        - $ref: "#/components/parameters/clientId"
+        - $ref: "#/components/parameters/dsid"
+      responses:
+        "200":
+          description: Full alias set
+          content:
+            application/json:
+              schema:
+                allOf:
+                  - $ref: "#/components/schemas/Envelope"
+                  - type: object
+                    properties:
+                      result:
+                        $ref: "#/components/schemas/HmeListResult"
+
+  /v2/hme/get:
+    post:
+      summary: Get one alias by anonymousId
+      description: Keyed by internal `anonymousId`, not the email string.
+      parameters:
+        - $ref: "#/components/parameters/clientBuildNumber"
+        - $ref: "#/components/parameters/clientMasteringNumber"
+        - $ref: "#/components/parameters/clientId"
+        - $ref: "#/components/parameters/dsid"
+      requestBody:
+        required: true
+        content:
+          text/plain:
+            schema:
+              type: object
+              required: [anonymousId]
+              properties:
+                anonymousId:
+                  type: string
+                  example: 5bkwp9bhv86328
+            example: '{"anonymousId":"5bkwp9bhv86328"}'
+      responses:
+        "200":
+          description: Canonical record
+          content:
+            application/json:
+              schema:
+                allOf:
+                  - $ref: "#/components/schemas/Envelope"
+                  - type: object
+                    properties:
+                      result:
+                        type: object
+                        properties:
+                          hme:
+                            $ref: "#/components/schemas/HmeRecord"
+
+components:
+  securitySchemes:
+    webSessionCookie:
+      type: apiKey
+      in: cookie
+      name: X-APPLE-WEBAUTH-TOKEN
+      description: >
+        Placeholder for the full iCloud web session cookie set. Short-lived;
+        expires with the web session.
+
+  parameters:
+    clientBuildNumber:
+      name: clientBuildNumber
+      in: query
+      required: true
+      schema:
+        type: string
+        example: "2622Build30"
+      description: >
+        Bumps over time (observed 2622Build20 → 2622Build30). Scrape from live
+        SPA requests / script paths; a last-resort default is acceptable briefly.
+    clientMasteringNumber:
+      name: clientMasteringNumber
+      in: query
+      required: true
+      schema:
+        type: string
+        example: "2622Build30"
+      description: Often identical to clientBuildNumber.
+    clientId:
+      name: clientId
+      in: query
+      required: true
+      schema:
+        type: string
+        format: uuid
+      description: Per web-session client id. SPA invents one; you may generate a UUID.
+    dsid:
+      name: dsid
+      in: query
+      required: true
+      schema:
+        type: string
+        example: "323004459"
+      description: >
+        Directory Services id for the account. Stable per Apple ID.
+        Best source: WKHTTPCookieStore (HttpOnly) — parse `d=<digits>` from
+        `X-APPLE-WEBAUTH-USER`. `document.cookie` cannot see HttpOnly cookies.
+
+  schemas:
+    Envelope:
+      type: object
+      required: [success]
+      properties:
+        success:
+          type: boolean
+        timestamp:
+          type: integer
+          format: int64
+          description: Epoch seconds (success responses)
+        result:
+          description: Present when success is true
+        error:
+          $ref: "#/components/schemas/APIError"
+
+    APIError:
+      type: object
+      properties:
+        code:
+          type: string
+          example: HME_NOT_RESERVED
+
+    HmeListResult:
+      type: object
+      required: [hmeEmails]
+      properties:
+        hmeEmails:
+          type: array
+          items:
+            $ref: "#/components/schemas/HmeRecord"
+        forwardToEmails:
+          type: array
+          items:
+            type: string
+            format: email
+        selectedForwardTo:
+          type: string
+          format: email
+
+    HmeRecord:
+      type: object
+      description: >
+        One alias. Same shape in list[], get.result.hme (canonical), and
+        reserve.result.hme (stub — timestamp 0, no forwardToEmail).
+      required: [hme, anonymousId, label, isActive, origin]
+      properties:
+        hme:
+          type: string
+          format: email
+        anonymousId:
+          type: string
+          description: Internal handle; key for /get
+        label:
+          type: string
+        note:
+          type: string
+        isActive:
+          type: boolean
+        createTimestamp:
+          type: integer
+          format: int64
+          description: Epoch ms. 0 in reserve stub; real in list/get.
+        forwardToEmail:
+          type: string
+          format: email
+          description: Present in list/get; absent in reserve stub.
+        recipientMailId:
+          type: string
+          description: Populated when origin is MAIL (sender hidden from).
+        origin:
+          type: string
+          enum: [ON_DEMAND, SAFARI, MAIL, IN_APP]
+          description: |
+            ON_DEMAND — created via Settings / this style of tool
+            SAFARI    — autofill (domain set)
+            MAIL      — hide-from-sender
+            IN_APP    — Sign in with Apple / in-app
+        originAppName:
+          type: string
+          description: IN_APP only
+        appBundleId:
+          type: string
+          description: IN_APP only; may carry a 10-char TEAMID. prefix
+        domain:
+          type: string
+          description: Site for SAFARI; blank/synthetic otherwise
